@@ -1,0 +1,57 @@
+//
+// SPDX-FileCopyrightText: 2026 The LineageOS Project
+// SPDX-License-Identifier: Apache-2.0
+//
+
+soong_namespace {
+    imports: [
+        "hardware/pixelworks/interfaces",
+    ],
+}
+
+cc_library_shared {
+    name: "libpxlw_iris_ext",
+    vendor: true,
+    compile_multilib: "64",
+    enabled: select((
+        soong_config_variable("qtidisplay", "pxlw_vendor_namespace"),
+        soong_config_variable("qtidisplay", "pxlw_hw_iris7"),
+    ), {
+        (any, true): true,
+        (default, default): false,
+    }),
+    srcs: [
+        "src/iris_ext.cpp",
+    ],
+    export_include_dirs: [
+        "include",
+    ],
+    header_libs: [
+        "libhardware_headers",
+    ],
+    export_header_lib_headers: [
+        "libhardware_headers",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-parameter",
+        "-DLOG_TAG=\"PxlwIrisExt\"",
+    ],
+    shared_libs: [
+        "libcutils",
+        "libhidlbase",
+        "liblog",
+        "libutils",
+        "vendor.pixelworks.hardware.display@1.0",
+    ] + select(soong_config_variable("qtidisplay", "pxlw_vendor_namespace"), {
+        any @ value: [
+            "//" + value + ":libpwirishalwrapper",
+        ],
+        default: [],
+    }),
+    export_shared_lib_headers: [
+        "libcutils",
+    ],
+}

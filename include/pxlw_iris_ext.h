@@ -1,0 +1,138 @@
+/*
+ * SPDX-FileCopyrightText: 2026 The LineageOS Project
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+#include <cutils/native_handle.h>
+#include <hardware/hwcomposer_defs.h>
+
+namespace sdm {
+struct DisplayConfigVariableInfo;
+struct LayerStack;
+}  // namespace sdm
+
+namespace pxlw_ext {
+
+// Mirrors HWC2_POWER_MODE_* values from hardware/hwcomposer2.h.
+enum class IrisPowerMode : int32_t {
+  kOff = 0,
+  kDoze = 1,
+  kOn = 2,
+  kDozeSuspend = 3,
+};
+
+struct IrisSessionCallbacks {
+  void *cookie = nullptr;
+  void (*refresh)(void *cookie) = nullptr;
+  // Invoked from an Iris service thread ONLY when SetDsiClkCB(enable=true) arrives.
+  // Host must take the primary display lock and call Iris7Controller::OnDsiClkEnabled().
+  bool (*on_dsi_clk_enable)(void *cookie) = nullptr;
+};
+
+struct IrisDisplayHost {
+  void *cookie = nullptr;
+  void (*refresh)(void *cookie) = nullptr;
+  bool (*get_supported_dsi_clks)(void *cookie, uint64_t *rates, size_t max_rates,
+                                 size_t *out_count) = nullptr;
+  // Returns true if clock change succeeded or is unsupported by the panel.
+  bool (*set_dynamic_dsi_clk)(void *cookie, uint64_t clk_hz, int *out_err) = nullptr;
+};
+
+struct IrisPresentInfo {
+  uint64_t display_id = 0;
+  sdm::LayerStack *layer_stack = nullptr;
+  int active_config = -1;
+  bool pending_config = false;
+  bool rr_pending = false;
+  bool video_present = false;
+  uint32_t video_layer_count = 0;
+  float video_coverage = 0.0f;
+  bool hdr_content = false;
+};
+
+// Runtime hardware check (true only when libpwirishalwrapper returns a live wrapper).
+bool IsIris7Available();
+
+// Primary display init + Iris service callback registration.
+void InitPrimaryDisplay(int32_t vsync_period_ns, uint32_t width, uint32_t height,
+                        sdm::DisplayConfigVariableInfo *config,
+                        const IrisSessionCallbacks &cb);
+
+// Notify Iris when a display config change has been applied to SDM.
+void OnActiveConfigApplied(uint32_t config, sdm::DisplayConfigVariableInfo *info);
+
+// Primary display layer identity & property forwarding.
+void OnLayerCreated(uint64_t display_id, uint64_t layer_id);
+void OnLayerDestroyed(uint64_t display_id, uint64_t layer_id, bool layer_set_empty);
+void OnLayerZOrder(uint64_t display_id, uint64_t layer_id, uint32_t z);
+void OnClientTarget(uint64_t display_id);
+void OnLayerBuffer(uint64_t display_id, uint64_t layer_id, const native_handle_t *handle);
+void OnLayerCompositionType(uint64_t display_id, uint64_t layer_id, bool is_client);
+void OnLayerDisplayFrame(uint64_t display_id, uint64_t layer_id, hwc_rect_t frame);
+void OnLayerSourceCrop(uint64_t display_id, uint64_t layer_id, hwc_frect_t crop);
+void OnLayerTransform(uint64_t display_id, uint64_t layer_id, int32_t transform);
+
+// Per-display Iris 7/7P state machine (ABYP->PT, explicit MEMC request engine,
+// auto video MEMC, and VRR/config switch hold during FRC unwind).
+class Iris7Controller {
+ public:
+  Iris7Controller() = default;
+
+  void SetHost(const IrisDisplayHost &host);
+
+  void BeforeSetPowerMode(uint64_t display_id, IrisPowerMode mode, bool teardown);
+  void AfterSetPowerMode(uint64_t display_id, IrisPowerMode prev_mode, IrisPowerMode mode,
+                         bool teardown, bool power_mode_ok);
+
+  void BeforeCommitLayerStack(int &bc0, int &bc1, int &bc2);
+  void AfterCommitLayerStack(int bc0, int bc1);
+  void OnPostCommitPresent(const IrisPresentInfo &info);
+
+  bool CanApplyPendingConfig();
+  bool OnDsiClkEnabled();
+
+ private:
+  void MaybeRequestPt();
+  bool MaybeRequestExplicitMemc(const IrisPresentInfo &info);
+  void MaybeRequestVideoMemc(const IrisPresentInfo &info);
+
+  IrisDisplayHost host_ = {};
+
+  // Auto ABYP->PT state machine.
+  bool pending_pt_ = false;
+  bool pt_requested_ = false;
+  bool pt_confirmed_ = false;
+  uint32_t pt_present_count_ = 0;
+  uint32_t pt_phase_ = 0;  // 0 bounce-low, 1 arm-high, 2 wait-latch, 3 fire
+  uint32_t pt_phase_frame_ = 0;
+  uint32_t pt_attempts_ = 0;
+
+  static constexpr uint32_t kPtMaxAttempts = 4;
+  static constexpr uint32_t kPtLatchFrames = 24;
+
+  // MEMC session state (shared by auto-video and explicit request engine).
+  bool memc_on_ = false;
+  bool memc_off_pending_ = false;
+  bool memc_request_driven_ = false;
+  uint32_t memc_video_frames_ = 0;
+  uint32_t memc_novideo_frames_ = 0;
+  uint32_t memc_request_backoff_ = 0;
+  int memc_last_config_ = -1;
+  int64_t memc_off_time_ns_ = 0;
+
+  static constexpr int kMemcRequestMaxVals = 8;
+  int32_t memc_request_vals_[kMemcRequestMaxVals] = {};
+  int memc_request_nvals_ = 0;
+
+  static constexpr int64_t kMemcUnwindNs = 200000000;  // 200ms
+  static constexpr uint32_t kMemcEnterFrames = 24;
+  static constexpr uint32_t kMemcExitFrames = 16;
+  static constexpr float kMemcMinVideoCoverage = 0.7f;
+};
+
+}  // namespace pxlw_ext
