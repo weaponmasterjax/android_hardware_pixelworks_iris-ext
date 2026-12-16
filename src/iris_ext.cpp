@@ -116,11 +116,14 @@ bool ResolveDsiBitClk(const IrisDisplayHost &host, bool pt_rate, uint64_t *out_c
   return true;
 }
 
-// Parse sys.display.iris.memc_request into irisConfigureSet(258) payload.
-// Accepted: "" / "0" / "off" -> off (return 0); "10,-1,50,-1,0,60" or space-separated.
-// Returns nvals (>=0) or -1 on malformed input. vals[0]==0 with nvals>0 is also off.
-int ParseMemcRequest(const char *prop, int32_t *vals, int max_vals) {
-  if (!prop || !vals || max_vals <= 0 || !prop[0]) {
+// Parse sys.display.iris.memc_request into IrisRequestCmd entries.
+// Accepted:
+// - "" / "0" / "off" -> off (return 0)
+// - Multi-command wire format: "258:40,-1,34,-1,3,60;267:3,17;273:1,3;47:13"
+// - Legacy bare type-258 payload: "10,-1,50,-1,0,60" or space-separated (vals[0]==0 -> off)
+// Returns command count (>=0) or -1 on malformed input.
+int ParseMemcRequest(const char *prop, Iris7Controller::IrisRequestCmd *cmds, int max_cmds) {
+  if (!prop || !cmds || max_cmds <= 0 || !prop[0]) {
     return 0;
   }
   while (*prop == ' ' || *prop == '\t') {
@@ -130,43 +133,218 @@ int ParseMemcRequest(const char *prop, int32_t *vals, int max_vals) {
     return 0;
   }
 
-  int n = 0;
-  const char *p = prop;
-  while (*p && n < max_vals) {
+  bool has_typed_syntax = false;
+  for (const char *scan = prop; *scan; scan++) {
+    if (*scan == ':' || *scan == ';') {
+      has_typed_syntax = true;
+      break;
+    }
+  }
+
+  if (!has_typed_syntax) {
+    Iris7Controller::IrisRequestCmd &cmd = cmds[0];
+    cmd = {};
+    cmd.type = 258;
+    const char *p = prop;
+    while (*p && cmd.nvals < Iris7Controller::kMemcRequestMaxVals) {
+      while (*p == ' ' || *p == '\t' || *p == ',') {
+        p++;
+      }
+      if (!*p) {
+        break;
+      }
+      char *end = nullptr;
+      errno = 0;
+      long v = strtol(p, &end, 10);
+      if (end == p || errno == ERANGE || v < INT32_MIN || v > INT32_MAX) {
+        return -1;
+      }
+      cmd.vals[cmd.nvals++] = static_cast<int32_t>(v);
+      p = end;
+    }
     while (*p == ' ' || *p == '\t' || *p == ',') {
+      p++;
+    }
+    if (*p) {
+      return -1;
+    }
+    if (cmd.nvals == 0 || cmd.vals[0] <= 0) {
+      return 0;
+    }
+    return 1;
+  }
+
+  int ncmds = 0;
+  const char *p = prop;
+  while (*p) {
+    while (*p == ' ' || *p == '\t') {
       p++;
     }
     if (!*p) {
       break;
     }
-    char *end = nullptr;
-    errno = 0;
-    long v = strtol(p, &end, 10);
-    if (end == p || errno == ERANGE || v < INT32_MIN || v > INT32_MAX) {
+    if (ncmds >= max_cmds) {
       return -1;
     }
-    vals[n++] = static_cast<int32_t>(v);
-    p = end;
+
+    char *end = nullptr;
+    errno = 0;
+    long t = strtol(p, &end, 10);
+    if (end == p || errno == ERANGE || t < 0 || t > INT32_MAX) {
+      return -1;
+    }
+    while (*end == ' ' || *end == '\t') {
+      end++;
+    }
+    if (*end != ':') {
+      return -1;
+    }
+    p = end + 1;
+
+    Iris7Controller::IrisRequestCmd &cmd = cmds[ncmds];
+    cmd = {};
+    cmd.type = static_cast<int32_t>(t);
+
+    while (*p && *p != ';') {
+      while (*p == ' ' || *p == '\t' || *p == ',') {
+        p++;
+      }
+      if (!*p || *p == ';') {
+        break;
+      }
+      if (cmd.nvals >= Iris7Controller::kMemcRequestMaxVals) {
+        return -1;
+      }
+      char *val_end = nullptr;
+      errno = 0;
+      long v = strtol(p, &val_end, 10);
+      if (val_end == p || errno == ERANGE || v < INT32_MIN || v > INT32_MAX) {
+        return -1;
+      }
+      cmd.vals[cmd.nvals++] = static_cast<int32_t>(v);
+      p = val_end;
+    }
+
+    if (cmd.nvals == 0) {
+      return -1;
+    }
+    ncmds++;
+    if (*p == ';') {
+      p++;
+      while (*p == ' ' || *p == '\t') {
+        p++;
+      }
+      if (!*p) {
+        return -1;
+      }
+    }
   }
-  while (*p == ' ' || *p == '\t' || *p == ',') {
-    p++;
+
+  if (ncmds == 1 && cmds[0].type == 258 && cmds[0].vals[0] <= 0) {
+    return 0;
   }
-  if (*p) {
-    return -1;
-  }
-  return n;
+  return ncmds;
 }
 
-bool MemcRequestValsEqual(const int32_t *a, int na, const int32_t *b, int nb) {
-  if (na != nb) {
+bool IrisRequestCmdEqual(const Iris7Controller::IrisRequestCmd &a,
+                         const Iris7Controller::IrisRequestCmd &b) {
+  if (a.type != b.type || a.nvals != b.nvals) {
     return false;
   }
-  for (int i = 0; i < na; i++) {
-    if (a[i] != b[i]) {
+  for (int i = 0; i < a.nvals; i++) {
+    if (a.vals[i] != b.vals[i]) {
       return false;
     }
   }
   return true;
+}
+
+bool MemcRequestCmdsEqual(const Iris7Controller::IrisRequestCmd *a, int na,
+                          const Iris7Controller::IrisRequestCmd *b, int nb) {
+  if (na != nb) {
+    return false;
+  }
+  for (int c = 0; c < na; c++) {
+    if (!IrisRequestCmdEqual(a[c], b[c])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool HasExactRequestCmd(const Iris7Controller::IrisRequestCmd *cmds, int ncmds,
+                        const Iris7Controller::IrisRequestCmd &target) {
+  for (int i = 0; i < ncmds; i++) {
+    if (IrisRequestCmdEqual(cmds[i], target)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool HasRequestType(const Iris7Controller::IrisRequestCmd *cmds, int ncmds, int32_t type) {
+  for (int i = 0; i < ncmds; i++) {
+    if (cmds[i].type == type) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ContainsType(const int32_t *types, int count, int32_t type) {
+  for (int i = 0; i < count; i++) {
+    if (types[i] == type) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool BuildOffPayload(int32_t type, android::hardware::hidl_vec<int32_t> *vals) {
+  if (!vals || type == 56 /* IRIS_ANALOG_BYPASS_MODE: managed by auto-PT */) {
+    return false;
+  }
+  if (type == 258) {
+    vals->resize(4);
+    (*vals)[0] = 0;
+    (*vals)[1] = -1;
+    (*vals)[2] = 0;
+    (*vals)[3] = -1;
+  } else if (type == 267) {
+    vals->resize(2);
+    (*vals)[0] = 3;
+    (*vals)[1] = 0;
+  } else {
+    vals->resize(1);
+    (*vals)[0] = 0;
+  }
+  return true;
+}
+
+int32_t SendIrisConfigureSet(const android::sp<IIris> &iris, int32_t type,
+                             const android::hardware::hidl_vec<int32_t> &vals,
+                             const char *op, const char *reason) {
+  auto ret = iris->irisConfigureSet(type, vals);
+  const int32_t status = ret.isOk() ? int32_t(ret) : INT32_MIN;
+  char payload[128] = {};
+  size_t off = 0;
+  for (size_t i = 0; i < vals.size() && off + 14 < sizeof(payload); i++) {
+    int w = snprintf(payload + off, sizeof(payload) - off, "%s%d", i ? "," : "", vals[i]);
+    if (w > 0) {
+      off += static_cast<size_t>(w);
+    }
+  }
+  if (!ret.isOk()) {
+    ALOGE("Pxlw Iris7: memc_request %s irisConfigureSet(%d, [%s]) transport failed: %s",
+          op, type, payload, ret.description().c_str());
+  } else if (status != 0) {
+    ALOGW("Pxlw Iris7: memc_request %s irisConfigureSet(%d, [%s]) rejected status=%d (%s)",
+          op, type, payload, status, reason);
+  } else {
+    ALOGI("Pxlw Iris7: memc_request %s irisConfigureSet(%d, [%s]) status=%d (%s)",
+          op, type, payload, status, reason);
+  }
+  return status;
 }
 
 }  // namespace
@@ -351,7 +529,7 @@ void Iris7Controller::AfterSetPowerMode(uint64_t display_id, IrisPowerMode prev_
     memc_video_frames_ = 0;
     memc_novideo_frames_ = 0;
     memc_request_backoff_ = 0;
-    memc_request_nvals_ = 0;
+    memc_request_ncmds_ = 0;
   }
 }
 
@@ -497,13 +675,13 @@ bool Iris7Controller::MaybeRequestExplicitMemc(const IrisPresentInfo &info) {
   property_get("sys.display.iris.memc_request", prop, "");
   prop[sizeof(prop) - 1] = '\0';
 
-  int32_t req_vals[kMemcRequestMaxVals] = {};
-  int req_n = ParseMemcRequest(prop, req_vals, kMemcRequestMaxVals);
+  IrisRequestCmd req_cmds[kMemcRequestMaxCmds] = {};
+  int req_n = ParseMemcRequest(prop, req_cmds, kMemcRequestMaxCmds);
   if (req_n < 0) {
     ALOGW("Pxlw Iris7: memc_request malformed '%s' — ignoring", prop);
     req_n = 0;
   }
-  const bool want_on = (req_n > 0 && req_vals[0] != 0);
+  const bool want_on = (req_n > 0);
 
   if (!want_on && !memc_request_driven_) {
     return false;
@@ -530,29 +708,30 @@ bool Iris7Controller::MaybeRequestExplicitMemc(const IrisPresentInfo &info) {
   if (force_off_timing && memc_on_) {
     do_off = true;
     reason = "timing applied";
-  } else if (enter_blocked && !memc_on_) {
-    return true;
   } else if (!want_on) {
-    if (memc_on_ || memc_off_pending_) {
-      do_off = true;
-      reason = memc_off_pending_ ? "off retry" : "request clear";
+    if (memc_on_ || memc_off_pending_ || memc_request_driven_) {
+      if (!memc_off_pending_ || memc_request_backoff_ == 0) {
+        do_off = true;
+        reason = memc_off_pending_ ? "off retry" : "request clear";
+      }
     } else {
       memc_request_driven_ = false;
-      memc_request_nvals_ = 0;
+      memc_request_ncmds_ = 0;
       return false;
     }
-  } else if (!memc_on_) {
+  } else if (enter_blocked && !memc_on_) {
+    return true;
+  } else if (!memc_request_driven_) {
     if (memc_request_backoff_ == 0 && !enter_blocked) {
       do_on = true;
       reason = "request";
     }
-  } else if (!MemcRequestValsEqual(req_vals, req_n, memc_request_vals_, memc_request_nvals_)) {
+  } else if (!MemcRequestCmdsEqual(req_cmds, req_n, memc_request_cmds_, memc_request_ncmds_)) {
     if (memc_request_backoff_ == 0 && !enter_blocked) {
       do_on = true;
       reason = "reconfigure";
     }
   } else {
-    memc_request_driven_ = true;
     return true;
   }
 
@@ -566,66 +745,145 @@ bool Iris7Controller::MaybeRequestExplicitMemc(const IrisPresentInfo &info) {
     return true;
   }
 
-  android::hardware::hidl_vec<int32_t> vals;
   if (do_off) {
-    vals.resize(4);
-    vals[0] = 0;
-    vals[1] = -1;
-    vals[2] = 0;
-    vals[3] = -1;
-  } else {
-    vals.resize(static_cast<size_t>(req_n));
-    for (int i = 0; i < req_n; i++) {
-      vals[i] = req_vals[i];
+    bool memc_reset_failed = false;
+    android::hardware::hidl_vec<int32_t> vals;
+    if (memc_on_ || memc_off_pending_) {
+      BuildOffPayload(258, &vals);
+      if (SendIrisConfigureSet(iris, 258, vals, "OFF", reason) != 0) {
+        memc_reset_failed = true;
+      } else {
+        if (memc_on_) {
+          memc_off_time_ns_ = systemTime(SYSTEM_TIME_MONOTONIC);
+        }
+        memc_on_ = false;
+      }
+    }
+    int32_t reset_types[kMemcRequestMaxCmds] = {};
+    int nreset = 0;
+    for (int c = 0; c < memc_request_ncmds_; c++) {
+      const int32_t type = memc_request_cmds_[c].type;
+      if (type == 258 || ContainsType(reset_types, nreset, type)) {
+        continue;
+      }
+      reset_types[nreset++] = type;
+      if (!BuildOffPayload(type, &vals)) {
+        continue;
+      }
+      SendIrisConfigureSet(iris, type, vals, "OFF", reason);
+    }
+    if (memc_reset_failed) {
+      memc_off_pending_ = true;
+      memc_request_driven_ = true;
+      memc_request_backoff_ = kMemcExitFrames;
+      return true;
+    }
+    memc_on_ = false;
+    memc_off_pending_ = false;
+    memc_request_driven_ = false;
+    memc_request_ncmds_ = 0;
+    return true;
+  }
+
+  // If MEMC (258) is active (from auto-video or a previous explicit request) and the new
+  // request omits 258, turn off 258 first so hardware FRC stays in sync with memc_on_.
+  if (memc_on_ && !HasRequestType(req_cmds, req_n, 258)) {
+    android::hardware::hidl_vec<int32_t> off_vals;
+    BuildOffPayload(258, &off_vals);
+    if (SendIrisConfigureSet(iris, 258, off_vals, "OFF", reason) != 0) {
+      memc_request_backoff_ = kMemcExitFrames;
+      return true;
+    }
+    memc_off_time_ns_ = systemTime(SYSTEM_TIME_MONOTONIC);
+    memc_on_ = false;
+  }
+
+  // Reconfiguring from an active request: reset any previously set non-258 type not in req_cmds.
+  if (memc_request_driven_) {
+    android::hardware::hidl_vec<int32_t> off_vals;
+    int32_t reset_types[kMemcRequestMaxCmds] = {};
+    int nreset = 0;
+    for (int c = 0; c < memc_request_ncmds_; c++) {
+      const int32_t prev_type = memc_request_cmds_[c].type;
+      if (prev_type == 258 || HasRequestType(req_cmds, req_n, prev_type) ||
+          ContainsType(reset_types, nreset, prev_type)) {
+        continue;
+      }
+      reset_types[nreset++] = prev_type;
+      if (!BuildOffPayload(prev_type, &off_vals)) {
+        continue;
+      }
+      SendIrisConfigureSet(iris, prev_type, off_vals, "OFF", "reconfigure");
     }
   }
 
-  auto ret = iris->irisConfigureSet(258 /* SET_HDR_FORMAL */, vals);
-  const int32_t status = ret.isOk() ? int32_t(ret) : INT32_MIN;
-  if (status != 0) {
-    if (!ret.isOk()) {
-      ALOGE("Pxlw Iris7: memc_request irisConfigureSet transport failed: %s",
-            ret.description().c_str());
+  IrisRequestCmd applied_cmds[kMemcRequestMaxCmds] = {};
+  int applied_n = 0;
+  bool memc_258_failed = false;
+  bool transport_failed = false;
+  bool new_memc_on = memc_on_;
+  for (int c = 0; c < req_n; c++) {
+    const IrisRequestCmd &cmd = req_cmds[c];
+    if (cmd.type == 56 /* IRIS_ANALOG_BYPASS_MODE: managed by auto-PT */) {
+      if (cmd.nvals > 0 && cmd.vals[0] == 0) {
+        ALOGI("Pxlw Iris7: memc_request skipping irisConfigureSet(56, [0]) (already in PT)");
+      } else {
+        ALOGW("Pxlw Iris7: memc_request ignoring irisConfigureSet(56, ...) (managed by auto-PT)");
+      }
+      applied_cmds[applied_n++] = cmd;
+      continue;
+    }
+
+    if (memc_request_driven_ && cmd.type != 258 &&
+        HasExactRequestCmd(memc_request_cmds_, memc_request_ncmds_, cmd)) {
+      applied_cmds[applied_n++] = cmd;
+      continue;
+    }
+
+    android::hardware::hidl_vec<int32_t> vals;
+    vals.resize(static_cast<size_t>(cmd.nvals));
+    for (int i = 0; i < cmd.nvals; i++) {
+      vals[i] = cmd.vals[i];
+    }
+    const int32_t status = SendIrisConfigureSet(iris, cmd.type, vals, "ON", reason);
+    if (status == 0) {
+      applied_cmds[applied_n++] = cmd;
+      if (cmd.type == 258) {
+        new_memc_on = (cmd.nvals > 0 && cmd.vals[0] > 0);
+      }
+    } else if (status == INT32_MIN) {
+      transport_failed = true;
+      if (cmd.type == 258) {
+        memc_258_failed = true;
+      }
+    } else if (cmd.type == 258) {
+      memc_258_failed = true;
     } else {
-      ALOGW("Pxlw Iris7: memc_request %s rejected status=%d — backoff %u presents",
-            do_on ? "ON" : "OFF", status, kMemcExitFrames);
+      // Non-258 command explicitly rejected by HAL: record so we do not retry every 16 frames.
+      applied_cmds[applied_n++] = cmd;
     }
-    if (do_off) {
-      memc_off_pending_ = true;
-      memc_request_driven_ = true;
-    }
+  }
+
+  if (applied_n == 0) {
     memc_request_backoff_ = kMemcExitFrames;
     return true;
   }
 
-  if (do_on) {
-    memc_on_ = true;
-    memc_request_driven_ = true;
-    memc_off_pending_ = false;
-    memc_request_nvals_ = req_n;
-    for (int i = 0; i < req_n; i++) {
-      memc_request_vals_[i] = req_vals[i];
-    }
-    memc_video_frames_ = 0;
-    memc_novideo_frames_ = 0;
-  } else {
-    memc_on_ = false;
-    memc_off_pending_ = false;
-    memc_request_driven_ = false;
-    memc_request_nvals_ = 0;
+  if (memc_on_ && !new_memc_on) {
     memc_off_time_ns_ = systemTime(SYSTEM_TIME_MONOTONIC);
   }
-
-  char payload[64] = {};
-  size_t off = 0;
-  for (size_t i = 0; i < vals.size() && off + 12 < sizeof(payload); i++) {
-    int w = snprintf(payload + off, sizeof(payload) - off, "%s%d", i ? "," : "", vals[i]);
-    if (w > 0) {
-      off += static_cast<size_t>(w);
-    }
+  memc_on_ = new_memc_on;
+  memc_request_driven_ = true;
+  memc_off_pending_ = false;
+  if (memc_258_failed || transport_failed) {
+    memc_request_backoff_ = kMemcExitFrames;
   }
-  ALOGI("Pxlw Iris7: memc_request %s irisConfigureSet(258, [%s]) status=%d (%s)",
-        do_on ? "ON" : "OFF", payload, status, reason);
+  memc_request_ncmds_ = applied_n;
+  for (int c = 0; c < applied_n; c++) {
+    memc_request_cmds_[c] = applied_cmds[c];
+  }
+  memc_video_frames_ = 0;
+  memc_novideo_frames_ = 0;
   return true;
 }
 

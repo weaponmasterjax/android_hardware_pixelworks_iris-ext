@@ -5,7 +5,7 @@ Standalone vendor extension library encapsulating the Pixelworks Iris 7/7P HWC s
 ## Features
 
 - **ABYP → PT State Machine**: Post-wake dynamic DSI bit-clock arming, bounce/latch, and `irisConfigureSet(56, 0)` transition with AOD `Doze → On` skip when PT is already confirmed.
-- **Explicit MEMC Request Engine**: Parses `sys.display.iris.memc_request` and applies `irisConfigureSet(258, ...)` at the `Present` boundary with timing interlocks and retry backoff.
+- **Explicit Iris Request Engine**: Parses `sys.display.iris.memc_request` (`type:v0,v1,...;...` multi-command or legacy type-258 payload) and applies `irisConfigureSet(type, ...)` at the `Present` boundary with timing interlocks and retry backoff.
 - **Auto Video MEMC**: SDR-only single fullscreen video layer detection (`>= 70%` framebuffer coverage, gated by `persist.sys.display.iris.auto_memc`) with hysteresis and sticky OFF retry.
 - **FRC Unwind VRR Hold**: Holds SF refresh-rate / config switches while MEMC is active or unwinding (`200ms` grace) to prevent `MEMC_CTRL_SWITCH_TIMEOUT`.
 - **Runtime Soft-Iris Safety**: All operations check `PxlwIrisWrapper::GetInstance()` at runtime so soft-iris devices sharing `pxlw_hw_iris7` are unaffected.
@@ -25,6 +25,6 @@ Standalone vendor extension library encapsulating the Pixelworks Iris 7/7P HWC s
 
 ## Properties
 
-- `sys.display.iris.memc_request`: Explicit `irisConfigureSet(258, ...)` payload (e.g., `"10,-1,50,-1,0,60"` or `"off"` / `"0"`).
+- `sys.display.iris.memc_request`: Explicit `irisConfigureSet` request payload (`"258:40,-1,34,-1,3,60;267:3,17;273:1,3"`, legacy `"10,-1,50,-1,0,60"`, or `"off"` / `"0"`).
 - `persist.sys.display.iris.auto_memc`: Auto video MEMC master switch (`0` = off, default `1`).
 - `ro.vendor.display.iris.pt_bit_clk` / `ro.vendor.display.iris.default_bit_clk` (optional): Override dynamic DSI bit-clock rates (Hz) instead of querying `GetSupportedDSIClock()`.

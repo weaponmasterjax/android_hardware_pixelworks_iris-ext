@@ -96,6 +96,14 @@ class Iris7Controller {
   bool CanApplyPendingConfig();
   bool OnDsiClkEnabled();
 
+  static constexpr int kMemcRequestMaxCmds = 8;
+  static constexpr int kMemcRequestMaxVals = 8;
+  struct IrisRequestCmd {
+    int32_t type = 0;
+    int32_t vals[kMemcRequestMaxVals] = {};
+    int nvals = 0;
+  };
+
  private:
   void MaybeRequestPt();
   bool MaybeRequestExplicitMemc(const IrisPresentInfo &info);
@@ -125,9 +133,8 @@ class Iris7Controller {
   int memc_last_config_ = -1;
   int64_t memc_off_time_ns_ = 0;
 
-  static constexpr int kMemcRequestMaxVals = 8;
-  int32_t memc_request_vals_[kMemcRequestMaxVals] = {};
-  int memc_request_nvals_ = 0;
+  IrisRequestCmd memc_request_cmds_[kMemcRequestMaxCmds] = {};
+  int memc_request_ncmds_ = 0;
 
   static constexpr int64_t kMemcUnwindNs = 200000000;  // 200ms
   static constexpr uint32_t kMemcEnterFrames = 24;
