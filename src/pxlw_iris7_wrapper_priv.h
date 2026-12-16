@@ -47,6 +47,7 @@ class PxlwIris7Wrapper {
 
   void PresentDisplay(unsigned long display);
 
+  // Writes span out[0..1] (8 bytes); a branch may rewrite out[0].
   int BuildLayerStack(int a, int b, sdm::LayerStack *stack, int *out);
   void Present(int a, int b, bool &flag, sdm::LayerStack *stack);
   void BeforeCommitLayerStack(int a, int b, int &x, int &y, int &z);

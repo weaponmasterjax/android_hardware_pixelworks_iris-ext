@@ -6,6 +6,7 @@
 #include "pxlw_iris_ext.h"
 #include "pxlw_iris7_wrapper_priv.h"
 
+#include <cerrno>
 #include <cinttypes>
 #include <climits>
 #include <cmath>
@@ -80,10 +81,16 @@ bool ResolveDsiBitClk(const IrisDisplayHost &host, bool pt_rate, uint64_t *out_c
   const char *prop_name = pt_rate ? "ro.vendor.display.iris.pt_bit_clk"
                                   : "ro.vendor.display.iris.default_bit_clk";
   property_get(prop_name, prop, "");
+  prop[sizeof(prop) - 1] = '\0';
   if (prop[0] != '\0') {
     char *end = nullptr;
+    errno = 0;
     unsigned long long val = strtoull(prop, &end, 10);
-    if (end != prop && *end == '\0' && val > 0) {
+    const char *number = prop;
+    while (*number == ' ' || *number == '\t') {
+      number++;
+    }
+    if (*number != '-' && errno != ERANGE && end != prop && *end == '\0' && val > 0) {
       *out_clk = static_cast<uint64_t>(val);
       return true;
     }
@@ -96,11 +103,16 @@ bool ResolveDsiBitClk(const IrisDisplayHost &host, bool pt_rate, uint64_t *out_c
 
   uint64_t rates[kMaxDsiClkRates] = {};
   size_t count = 0;
-  if (!host.get_supported_dsi_clks(host.cookie, rates, kMaxDsiClkRates, &count) || count == 0) {
+  if (!host.get_supported_dsi_clks(host.cookie, rates, kMaxDsiClkRates, &count) || count == 0 ||
+      count > kMaxDsiClkRates) {
     return false;
   }
 
-  *out_clk = pt_rate ? ((count > 1) ? rates[1] : rates[count - 1]) : rates[0];
+  const size_t index = pt_rate && count > 1 ? 1 : 0;
+  if (rates[index] == 0) {
+    return false;
+  }
+  *out_clk = rates[index];
   return true;
 }
 
@@ -108,7 +120,7 @@ bool ResolveDsiBitClk(const IrisDisplayHost &host, bool pt_rate, uint64_t *out_c
 // Accepted: "" / "0" / "off" -> off (return 0); "10,-1,50,-1,0,60" or space-separated.
 // Returns nvals (>=0) or -1 on malformed input. vals[0]==0 with nvals>0 is also off.
 int ParseMemcRequest(const char *prop, int32_t *vals, int max_vals) {
-  if (!prop || !prop[0]) {
+  if (!prop || !vals || max_vals <= 0 || !prop[0]) {
     return 0;
   }
   while (*prop == ' ' || *prop == '\t') {
@@ -128,8 +140,9 @@ int ParseMemcRequest(const char *prop, int32_t *vals, int max_vals) {
       break;
     }
     char *end = nullptr;
+    errno = 0;
     long v = strtol(p, &end, 10);
-    if (end == p) {
+    if (end == p || errno == ERANGE || v < INT32_MIN || v > INT32_MAX) {
       return -1;
     }
     vals[n++] = static_cast<int32_t>(v);
@@ -360,11 +373,14 @@ void Iris7Controller::OnPostCommitPresent(const IrisPresentInfo &info) {
     return;
   }
 
-  int build_out = 0;
-  iris7->BuildLayerStack(0, 0, info.layer_stack, &build_out);
-  bool present_flag = false;
-  iris7->Present(0, 0, present_flag, info.layer_stack);
-  iris7->PresentDisplay(static_cast<unsigned long>(info.display_id));
+  if (info.layer_stack) {
+    // The vendor wrapper touches out[0..1] (8 bytes); a branch may rewrite out[0].
+    int build_out[2] = {};
+    iris7->BuildLayerStack(0, 0, info.layer_stack, build_out);
+    bool present_flag = false;
+    iris7->Present(0, 0, present_flag, info.layer_stack);
+    iris7->PresentDisplay(static_cast<unsigned long>(info.display_id));
+  }
 
   MaybeRequestPt();
   if (!MaybeRequestExplicitMemc(info)) {
@@ -479,6 +495,7 @@ void Iris7Controller::MaybeRequestPt() {
 bool Iris7Controller::MaybeRequestExplicitMemc(const IrisPresentInfo &info) {
   char prop[PROPERTY_VALUE_MAX] = {};
   property_get("sys.display.iris.memc_request", prop, "");
+  prop[sizeof(prop) - 1] = '\0';
 
   int32_t req_vals[kMemcRequestMaxVals] = {};
   int req_n = ParseMemcRequest(prop, req_vals, kMemcRequestMaxVals);
@@ -615,6 +632,7 @@ bool Iris7Controller::MaybeRequestExplicitMemc(const IrisPresentInfo &info) {
 void Iris7Controller::MaybeRequestVideoMemc(const IrisPresentInfo &info) {
   char prop[PROPERTY_VALUE_MAX] = {};
   property_get("persist.sys.display.iris.auto_memc", prop, "1");
+  prop[sizeof(prop) - 1] = '\0';
   const bool kill = (prop[0] == '0');
   if (kill && !memc_on_) {
     return;
