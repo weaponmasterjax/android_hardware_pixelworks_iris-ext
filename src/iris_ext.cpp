@@ -464,6 +464,63 @@ void Iris7Controller::SetHost(const IrisDisplayHost &host) {
   host_ = host;
 }
 
+Iris7Controller::DsiClockSetResult Iris7Controller::RequestDsiClock(uint64_t clk_hz, int *out_err) {
+  if (out_err) {
+    *out_err = 0;
+  }
+  if (!host_.set_dynamic_dsi_clk) {
+    return DsiClockSetResult::kUnsupported;
+  }
+
+  int err = 0;
+  const bool accepted = host_.set_dynamic_dsi_clk(host_.cookie, clk_hz, &err);
+  if (out_err) {
+    *out_err = err;
+  }
+
+  // These values mirror the stable DisplayError ordinals carried by the legacy int callback.
+  switch (err) {
+    case 2:  // kErrorNotSupported after a supported-rate query means current state deferred it.
+      return DsiClockSetResult::kDeferred;
+    case 3:  // kErrorPermission
+      return DsiClockSetResult::kPanelInactive;
+    case 7:  // kErrorParameters
+      return DsiClockSetResult::kInvalidTarget;
+    case 19:  // kErrorDeviceRemoved
+      return DsiClockSetResult::kFailed;
+    case 21:  // kErrorDeferred
+      return DsiClockSetResult::kDeferred;
+    default:
+      return accepted ? DsiClockSetResult::kQueued : DsiClockSetResult::kFailed;
+  }
+}
+
+void Iris7Controller::HandleDsiClockFailure(DsiClockSetResult result, const char *phase) {
+  if (result == DsiClockSetResult::kPanelInactive || result == DsiClockSetResult::kDeferred) {
+    ALOGW("Pxlw Iris7: auto-PT %s waiting for display state (clock result=%u)", phase,
+          static_cast<unsigned>(result));
+    return;
+  }
+  if (result == DsiClockSetResult::kUnsupported ||
+      result == DsiClockSetResult::kInvalidTarget) {
+    pending_pt_ = false;
+    ALOGE("Pxlw Iris7: auto-PT stopped at %s (clock result=%u)", phase,
+          static_cast<unsigned>(result));
+    return;
+  }
+  if (result == DsiClockSetResult::kFailed) {
+    pt_clock_retries_++;
+    if (pt_clock_retries_ >= kPtMaxAttempts) {
+      pending_pt_ = false;
+      ALOGE("Pxlw Iris7: auto-PT stopped at %s after %u clock failures", phase,
+            pt_clock_retries_);
+    } else {
+      ALOGW("Pxlw Iris7: auto-PT %s clock request failed (retry %u/%u)", phase,
+            pt_clock_retries_, kPtMaxAttempts);
+    }
+  }
+}
+
 void Iris7Controller::BeforeSetPowerMode(uint64_t display_id, IrisPowerMode mode, bool teardown) {
   if (auto *iris7 = GetIris7Wrapper()) {
     iris7->BeforeSetPowerMode(static_cast<unsigned long>(display_id), static_cast<int>(mode),
@@ -484,10 +541,9 @@ void Iris7Controller::AfterSetPowerMode(uint64_t display_id, IrisPowerMode prev_
     return;
   }
 
-  // Pre-arm Iris7P PT bit-clk after panel on. Kernel iris_abyp_switch_proc requires
-  // cached_clk_rate == bit_clk_list.rates[1]; without this, irisServiceModeSwitchBypassToPt
-  // times out and display stays in SLEEP-ABYPASS.
-  //
+  // Iris7P PT bit-clk is requested from the active-present state machine.
+  // The legacy host callback has no committed-clock readback, so PT configuration
+  // follows a settling window rather than a verified hardware-clock state.
   // Skip re-arm on AOD Doze -> On when PT is already confirmed so fingerprint unlock
   // does not bounce DSI bit-clk and race the 120 Hz path.
   if (mode == IrisPowerMode::kOn) {
@@ -496,14 +552,9 @@ void Iris7Controller::AfterSetPowerMode(uint64_t display_id, IrisPowerMode prev_
     if (skip_pt_rearm) {
       ALOGI("Pxlw Iris7: skip auto-PT re-arm on Doze->On (PT already confirmed)");
     } else {
-      uint64_t target = 0;
-      if (ResolveDsiBitClk(host_, /*pt_rate=*/true, &target) && host_.set_dynamic_dsi_clk) {
-        int err = 0;
-        host_.set_dynamic_dsi_clk(host_.cookie, target, &err);
-        ALOGI("Pxlw Iris7: post-On SetDynamicDSIClock target=%" PRIu64 " err=%d", target, err);
-      } else {
-        ALOGW("Pxlw Iris7: post-On SetDynamicDSIClock skipped (no supported DSI clock)");
-      }
+      // SDM may still be in deferred power-on here. The PT state machine requests
+      // and verifies the clock from the first active present instead.
+      ALOGI("Pxlw Iris7: defer post-On PT bit-clk request until active present");
       pending_pt_ = true;
       pt_requested_ = false;
       pt_confirmed_ = false;
@@ -511,6 +562,7 @@ void Iris7Controller::AfterSetPowerMode(uint64_t display_id, IrisPowerMode prev_
       pt_phase_ = 0;
       pt_phase_frame_ = 0;
       pt_attempts_ = 0;
+      pt_clock_retries_ = 0;
     }
   } else if (mode == IrisPowerMode::kOff || mode == IrisPowerMode::kDozeSuspend) {
     pending_pt_ = false;
@@ -518,7 +570,9 @@ void Iris7Controller::AfterSetPowerMode(uint64_t display_id, IrisPowerMode prev_
     pt_confirmed_ = false;
     pt_present_count_ = 0;
     pt_phase_ = 0;
+    pt_phase_frame_ = 0;
     pt_attempts_ = 0;
+    pt_clock_retries_ = 0;
   }
 
   if (mode != IrisPowerMode::kOn) {
@@ -568,27 +622,25 @@ void Iris7Controller::OnPostCommitPresent(const IrisPresentInfo &info) {
 
 bool Iris7Controller::OnDsiClkEnabled() {
   uint64_t target = 0;
-  bool ok = false;
-  if (ResolveDsiBitClk(host_, /*pt_rate=*/true, &target) && host_.set_dynamic_dsi_clk) {
-    int err = 0;
-    ok = host_.set_dynamic_dsi_clk(host_.cookie, target, &err);
-    ALOGI("Pxlw Iris7: SetIrisDynamicDsiClk enable=1 target=%" PRIu64 " err=%d", target, err);
-  } else {
+  const bool has_supported_target = ResolveDsiBitClk(host_, /*pt_rate=*/true, &target);
+  if (!has_supported_target) {
     ALOGW("Pxlw Iris7: SetIrisDynamicDsiClk enable=1 — no supported DSI clock");
   }
+
+  pending_pt_ = true;
+  pt_requested_ = false;
+  pt_confirmed_ = false;
+  pt_present_count_ = 0;
+  pt_phase_ = 0;
+  pt_phase_frame_ = 0;
+  pt_clock_retries_ = 0;
+  ALOGI("Pxlw Iris7: defer service enable clock request until active present");
 
   if (host_.refresh) {
     host_.refresh(host_.cookie);
   }
 
-  ALOGI("Pxlw Iris7: IrisNotifyDsiClkEnabled — re-arm auto-PT after service enable=1");
-  pending_pt_ = true;
-  pt_requested_ = false;
-  pt_confirmed_ = false;
-  pt_present_count_ = 0;
-  pt_phase_ = 2;
-  pt_phase_frame_ = 0;
-  return ok;
+  return has_supported_target;
 }
 
 void Iris7Controller::MaybeRequestPt() {
@@ -603,48 +655,64 @@ void Iris7Controller::MaybeRequestPt() {
 
   pt_present_count_++;
 
-  // Phase 0: bounce to default rate so SDM cannot short-circuit the next high-rate set.
+  // Phase 0: request the default rate. Advance only when the legacy host callback
+  // reports success; a separate committed-clock readback is unavailable here.
   if (pt_phase_ == 0) {
     uint64_t bounce = 0;
-    if (ResolveDsiBitClk(host_, /*pt_rate=*/false, &bounce) && host_.set_dynamic_dsi_clk) {
-      int err = 0;
-      host_.set_dynamic_dsi_clk(host_.cookie, bounce, &err);
-      ALOGI("Pxlw Iris7: auto-PT phase0 bounce to default bit-clk %" PRIu64, bounce);
-    } else {
-      ALOGW("Pxlw Iris7: auto-PT phase0 skipped (no supported DSI clock)");
+    if (!ResolveDsiBitClk(host_, /*pt_rate=*/false, &bounce)) {
+      ALOGW("Pxlw Iris7: auto-PT phase0 waiting for supported default DSI clock");
+      return;
+    }
+    int err = 0;
+    DsiClockSetResult result = RequestDsiClock(bounce, &err);
+    ALOGI("Pxlw Iris7: auto-PT phase0 default bit-clk=%" PRIu64 " result=%u err=%d",
+          bounce, static_cast<unsigned>(result), err);
+    if (result != DsiClockSetResult::kQueued) {
+      HandleDsiClockFailure(result, "phase0");
+      return;
     }
     pt_phase_ = 1;
     pt_phase_frame_ = pt_present_count_;
     return;
   }
 
-  // Phase 1: arm PT bit-clk.
+  // Phase 1: allow the default-clock request to settle before requesting PT.
+  // The legacy host callback has no committed-clock readback.
   if (pt_phase_ == 1) {
-    if (pt_present_count_ - pt_phase_frame_ < 2) {
+    const uint32_t elapsed = pt_present_count_ - pt_phase_frame_;
+    if (elapsed < 2) {
       return;
     }
+
     uint64_t target = 0;
-    if (ResolveDsiBitClk(host_, /*pt_rate=*/true, &target) && host_.set_dynamic_dsi_clk) {
-      int err = 0;
-      host_.set_dynamic_dsi_clk(host_.cookie, target, &err);
-      ALOGI("Pxlw Iris7: auto-PT phase1 arm PT bit-clk %" PRIu64, target);
-    } else {
-      ALOGW("Pxlw Iris7: auto-PT phase1 skipped (no supported DSI clock)");
+    if (!ResolveDsiBitClk(host_, /*pt_rate=*/true, &target)) {
+      ALOGW("Pxlw Iris7: auto-PT phase1 waiting for supported PT DSI clock");
+      return;
+    }
+    int err = 0;
+    DsiClockSetResult result = RequestDsiClock(target, &err);
+    ALOGI("Pxlw Iris7: auto-PT phase1 PT bit-clk=%" PRIu64 " result=%u err=%d",
+          target, static_cast<unsigned>(result), err);
+    if (result != DsiClockSetResult::kQueued) {
+      HandleDsiClockFailure(result, "phase1");
+      return;
     }
     pt_phase_ = 2;
     pt_phase_frame_ = pt_present_count_;
     return;
   }
 
-  // Phase 2: wait for dyn bit-clk kickoff to fill kernel cached_clk_rate.
+  // Phase 2: wait after the PT request. The legacy host API cannot read back the
+  // committed clock, so this is a settling window rather than physical confirmation.
   if (pt_phase_ == 2) {
     if (pt_present_count_ - pt_phase_frame_ < kPtLatchFrames) {
       return;
     }
-    pt_phase_ = 3;
+    ALOGI("Pxlw Iris7: PT clock settling window elapsed (no host clock readback)");
+    pt_phase_ = 4;
   }
 
-  // Phase 3: irisConfigureSet(56, 0) -> BypassToPt.
+  // Phase 4: irisConfigureSet(56, 0) -> BypassToPt.
   auto iris = GetIrisHal();
   if (iris == nullptr) {
     ALOGW("Pxlw Iris7: auto-PT IIris getService failed (retry)");

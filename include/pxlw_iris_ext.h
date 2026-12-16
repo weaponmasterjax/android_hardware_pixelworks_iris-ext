@@ -39,7 +39,6 @@ struct IrisDisplayHost {
   void (*refresh)(void *cookie) = nullptr;
   bool (*get_supported_dsi_clks)(void *cookie, uint64_t *rates, size_t max_rates,
                                  size_t *out_count) = nullptr;
-  // Returns true if clock change succeeded or is unsupported by the panel.
   bool (*set_dynamic_dsi_clk)(void *cookie, uint64_t clk_hz, int *out_err) = nullptr;
 };
 
@@ -105,7 +104,18 @@ class Iris7Controller {
   };
 
  private:
+  enum class DsiClockSetResult : uint8_t {
+    kQueued,
+    kPanelInactive,
+    kDeferred,
+    kUnsupported,
+    kInvalidTarget,
+    kFailed,
+  };
+
   void MaybeRequestPt();
+  DsiClockSetResult RequestDsiClock(uint64_t clk_hz, int *out_err = nullptr);
+  void HandleDsiClockFailure(DsiClockSetResult result, const char *phase);
   bool MaybeRequestExplicitMemc(const IrisPresentInfo &info);
   void MaybeRequestVideoMemc(const IrisPresentInfo &info);
 
@@ -116,9 +126,10 @@ class Iris7Controller {
   bool pt_requested_ = false;
   bool pt_confirmed_ = false;
   uint32_t pt_present_count_ = 0;
-  uint32_t pt_phase_ = 0;  // 0 bounce-low, 1 arm-high, 2 wait-latch, 3 fire
+  uint32_t pt_phase_ = 0;  // 0 request default, 1 settle/request PT, 2 wait PT settle, 4 fire
   uint32_t pt_phase_frame_ = 0;
   uint32_t pt_attempts_ = 0;
+  uint32_t pt_clock_retries_ = 0;
 
   static constexpr uint32_t kPtMaxAttempts = 4;
   static constexpr uint32_t kPtLatchFrames = 24;
