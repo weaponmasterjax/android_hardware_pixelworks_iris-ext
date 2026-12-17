@@ -7,6 +7,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
+#include <memory>
 
 #include <cutils/native_handle.h>
 #include <hardware/hwcomposer_defs.h>
@@ -76,11 +78,14 @@ void OnLayerDisplayFrame(uint64_t display_id, uint64_t layer_id, hwc_rect_t fram
 void OnLayerSourceCrop(uint64_t display_id, uint64_t layer_id, hwc_frect_t crop);
 void OnLayerTransform(uint64_t display_id, uint64_t layer_id, int32_t transform);
 
-// Per-display Iris 7/7P state machine (ABYP->PT, explicit MEMC request engine,
+// Per-display Iris 7/7P state machine (ABYP<->PT, explicit MEMC request engine,
 // auto video MEMC, and VRR/config switch hold during FRC unwind).
 class Iris7Controller {
  public:
   Iris7Controller() = default;
+  ~Iris7Controller();
+  Iris7Controller(const Iris7Controller &) = delete;
+  Iris7Controller &operator=(const Iris7Controller &) = delete;
 
   void SetHost(const IrisDisplayHost &host);
 
@@ -113,22 +118,47 @@ class Iris7Controller {
     kFailed,
   };
 
+  enum class Transition { kProbe, kWake, kSleep };
+  struct PowerJob;
+  void StartTransition(Transition action);
+  void ResetPt();
   void MaybeRequestPt();
   DsiClockSetResult RequestDsiClock(uint64_t clk_hz, int *out_err = nullptr);
   void HandleDsiClockFailure(DsiClockSetResult result, const char *phase);
-  bool MaybeRequestExplicitMemc(const IrisPresentInfo &info);
-  void MaybeRequestVideoMemc(const IrisPresentInfo &info);
+  bool MaybeRequestExplicitMemc(const IrisPresentInfo &info, const IrisRequestCmd *req_cmds,
+                                int req_n);
+  void MaybeRequestVideoMemc(const IrisPresentInfo &info, bool video);
 
   IrisDisplayHost host_ = {};
 
-  // Auto ABYP->PT state machine.
+  // Only the display lock owner advances state. Workers own a single cancellable token.
+  std::shared_ptr<PowerJob> job_;
+  bool panel_on_ = false;
+  bool demand_ = false;
+  bool idle_checked_ = false;
+  bool abyp_confirmed_ = false;
+  // Only failed non-MEMC OFFs survive a request cache replacement.
+  struct PqReset {
+    unsigned attempts = 0;
+    int64_t retry_ns = 0;
+  };
+  std::map<int32_t, PqReset> pq_resets_;
+  void ResetUnusedPq(const IrisRequestCmd *next, int count, const char *reason);
+  void RetryPqResets(const IrisRequestCmd *next, int count);
+  bool config_hold_ = false;
+  int64_t config_retry_ns_ = 0;
+  bool SuspendMemcForConfig();
+  bool wake_failed_ = false;
+  uint32_t wake_attempts_ = 0;
+  uint32_t sleep_attempts_ = 0;
+  IrisRequestCmd demand_cmds_[kMemcRequestMaxCmds] = {};
+  int demand_ncmds_ = 0;
+
   bool pending_pt_ = false;
-  bool pt_requested_ = false;
   bool pt_confirmed_ = false;
   uint32_t pt_present_count_ = 0;
   uint32_t pt_phase_ = 0;  // 0 request default, 1 settle/request PT, 2 wait PT settle, 4 fire
   uint32_t pt_phase_frame_ = 0;
-  uint32_t pt_attempts_ = 0;
   uint32_t pt_clock_retries_ = 0;
 
   static constexpr uint32_t kPtMaxAttempts = 4;

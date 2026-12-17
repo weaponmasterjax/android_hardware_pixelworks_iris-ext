@@ -6,6 +6,12 @@
 #include "pxlw_iris_ext.h"
 #include "pxlw_iris7_wrapper_priv.h"
 
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <mutex>
+#include <thread>
+#include <utility>
 #include <cerrno>
 #include <cinttypes>
 #include <climits>
@@ -34,10 +40,10 @@ pxlw::PxlwIris7Wrapper *GetIris7Wrapper() {
 
 // IIris is registered in-process by libpwirisservicei7p — cache after first hit.
 android::sp<IIris> GetIrisHal() {
-  static android::sp<IIris> iris = nullptr;
-  if (iris == nullptr) {
-    iris = IIris::getService();
-  }
+  static std::mutex lock;
+  static android::sp<IIris> iris;
+  std::lock_guard<std::mutex> guard(lock);
+  if (!iris) iris = IIris::tryGetService();
   return iris;
 }
 
@@ -49,12 +55,8 @@ void OnIrisRefreshCB(void *cookie) {
 }
 
 bool OnIrisDsiClkCB(void *cookie, bool enable) {
-  // LOCK INVARIANT: this runs on an Iris service thread and the host's
-  // on_dsi_clk_enable acquires the primary display lock. It must never be
-  // reached synchronously from a wrapper/HIDL call issued while Present holds
-  // that lock — today that is safe because enable=false returns immediately
-  // without locking and the service sends enable=true asynchronously after a
-  // BypassToPt timeout.
+  // enable=true can also follow successful PT->ABYP. Only the display
+  // state machine may arm a new wake. Type 56 runs outside the display lock.
   if (!enable) {
     ALOGI("Pxlw Iris7: SetIrisDynamicDsiClk enable=0 — no-op (keep PT bit-clk)");
     return true;
@@ -240,10 +242,46 @@ int ParseMemcRequest(const char *prop, Iris7Controller::IrisRequestCmd *cmds, in
     }
   }
 
-  if (ncmds == 1 && cmds[0].type == 258 && cmds[0].vals[0] <= 0) {
-    return 0;
+  // Strip externally supplied bypass commands before deciding demand or caching.
+  // A batch of stock OFF commands is equivalent to clearing the property.
+  int kept = 0;
+  bool active = false;
+  for (int i = 0; i < ncmds; ++i) {
+    const auto &cmd = cmds[i];
+    if (cmd.type == 56) continue;
+    if (cmd.type == 267) {
+      if (cmd.nvals < 2) return -1;
+      active |= cmd.vals[1] != 0;
+    } else {
+      active |= cmd.vals[0] > 0;
+    }
+    cmds[kept++] = cmd;
   }
-  return ncmds;
+  return active ? kept : 0;
+}
+
+int ReadRequest(Iris7Controller::IrisRequestCmd *cmds) {
+  char prop[PROPERTY_VALUE_MAX] = {};
+  property_get("sys.display.iris.memc_request", prop, "");
+  return ParseMemcRequest(prop, cmds, Iris7Controller::kMemcRequestMaxCmds);
+}
+
+enum class Mode { kUnknown, kBypass, kPt, kBusy };
+
+Mode ReadMode() {
+  FILE *file = fopen("/sys/kernel/iris/display_mode", "re");
+  if (!file) {
+    ALOGW("Pxlw Iris7: display_mode open failed: %d", errno);
+    return Mode::kUnknown;
+  }
+  char mode[64] = {};
+  const bool ok = fgets(mode, sizeof(mode), file) != nullptr;
+  fclose(file);
+  if (!ok) return Mode::kUnknown;
+  mode[strcspn(mode, "\r\n")] = 0;
+  if (!strcmp(mode, "SLEEP-ABYPASS") || !strcmp(mode, "STANDBY-ABYPASS")) return Mode::kBypass;
+  if (!strcmp(mode, "SINGLE-PT")) return Mode::kPt;
+  return Mode::kBusy;  // Includes PT-SR, FRC, RFB, dual and unrecognized states.
 }
 
 bool IrisRequestCmdEqual(const Iris7Controller::IrisRequestCmd &a,
@@ -460,6 +498,128 @@ void OnLayerTransform(uint64_t display_id, uint64_t layer_id, int32_t transform)
   }
 }
 
+// The vendor service can wait for several display frames and call back into HWC.
+// Never join under the display lock or capture the display/controller in a worker.
+struct Iris7Controller::PowerJob {
+  explicit PowerJob(Transition action) : action(action) {}
+  const Transition action;
+  std::atomic<bool> cancelled{false};
+  std::atomic<bool> done{false};
+  Mode mode = Mode::kUnknown;  // Published by done.
+
+  std::atomic<bool> retired{false};
+  bool retry = false;  // Immutable after thread creation.
+
+  bool FrcIdle(const android::sp<IIris> &iris) {
+    // GET_IRIS_PWIL_MODE_STATE reads PWIL_STATUS. Even PT reports 8 until FRC is idle.
+    android::hardware::hidl_vec<int32_t> query;
+    query.resize(1);
+    query[0] = 8;
+    int32_t state = -1;
+    auto ret = iris->irisConfigureGet(177, query, [&](int32_t status,
+        const android::hardware::hidl_vec<int32_t> &result) {
+      if (status == 0 && result.size() == 1) state = result[0];
+    });
+    return ret.isOk() && state == 2;
+  }
+
+  Mode Run() {
+    using namespace std::chrono_literals;
+    // Serialize across display recreation too. Only workers acquire this mutex.
+    static std::mutex transition_lock;
+    std::lock_guard<std::mutex> guard(transition_lock);
+    if (retry) {
+      for (int i = 0; i < 25 && !cancelled; ++i) std::this_thread::sleep_for(20ms);
+    }
+    if (cancelled) return Mode::kUnknown;
+    const bool sleep = action == Transition::kSleep;
+    Mode current = ReadMode();
+    if (sleep || action == Transition::kProbe) {
+      for (int i = 0; i < 20 && !cancelled &&
+           (current == Mode::kBusy || current == Mode::kUnknown); ++i) {
+        std::this_thread::sleep_for(50ms);
+        current = ReadMode();
+      }
+    }
+    if (sleep) {
+      if (current != Mode::kPt) return current;
+      constexpr auto debounce = 800ms;
+      for (auto elapsed = 0ms; elapsed < debounce && !cancelled; elapsed += 20ms) {
+        std::this_thread::sleep_for(20ms);
+      }
+    }
+    if (cancelled || action == Transition::kProbe) return current;
+    auto iris = GetIrisHal();
+    for (int i = 0; !iris && !cancelled && i < 3; ++i) {
+      std::this_thread::sleep_for(50ms);
+      iris = GetIrisHal();
+    }
+    if (!iris || cancelled) return Mode::kUnknown;
+    current = ReadMode();
+    if (current != (sleep ? Mode::kPt : Mode::kBypass)) return current;
+    IrisRequestCmd cmds[kMemcRequestMaxCmds] = {};
+    if (sleep) {
+      bool idle = false;
+      for (int i = 0; i < 3 && !cancelled; ++i) {
+        if (ReadRequest(cmds) != 0 || ReadMode() != Mode::kPt) return Mode::kUnknown;
+        if (FrcIdle(iris)) {
+          idle = true;
+          break;
+        }
+        std::this_thread::sleep_for(50ms);
+      }
+      if (!idle || ReadMode() != Mode::kPt || ReadRequest(cmds) != 0) {
+        ALOGW("Pxlw Iris7: idle PT not confirmed, skip ABYP");
+        return Mode::kUnknown;
+      }
+    }
+    android::hardware::hidl_vec<int32_t> vals;
+    vals.resize(1);
+    vals[0] = sleep ? 1 : 0;
+    if (cancelled) return current;
+    SendIrisConfigureSet(iris, 56, vals, sleep ? "ABYP" : "PT", sleep ? "idle" : "demand");
+    const Mode target = sleep ? Mode::kBypass : Mode::kPt;
+    // Cancellation suppresses consuming the result, not the vendor's queued command.
+    // Keep the single-flight slot through readback once Type 56 was submitted.
+    for (int i = 0; i < 35; ++i) {
+      current = ReadMode();
+      if (current == target) return current;
+      std::this_thread::sleep_for(20ms);
+    }
+    if (cancelled) return Mode::kUnknown;
+    ALOGW("Pxlw Iris7: type 56 readback timeout (target=%d)", vals[0]);
+    return Mode::kUnknown;
+  }
+};
+
+Iris7Controller::~Iris7Controller() {
+  if (job_) {
+    job_->retired = true;
+    job_->cancelled = true;
+  }
+}
+
+void Iris7Controller::StartTransition(Transition action) {
+  job_ = std::make_shared<PowerJob>(action);
+  job_->retry = (action == Transition::kProbe && wake_attempts_ > 1) ||
+                (action == Transition::kSleep && sleep_attempts_ > 1);
+  std::thread([job = job_, cb = g_session_cb] {
+    job->mode = job->Run();
+    job->done = true;
+    // Session callback is process-wide, unlike the per-display host cookie.
+    if (!job->retired && cb.refresh) cb.refresh(cb.cookie);
+  }).detach();
+}
+
+void Iris7Controller::ResetPt() {
+  pending_pt_ = false;
+  pt_confirmed_ = false;
+  pt_present_count_ = 0;
+  pt_phase_ = 0;
+  pt_phase_frame_ = 0;
+  pt_clock_retries_ = 0;
+}
+
 void Iris7Controller::SetHost(const IrisDisplayHost &host) {
   host_ = host;
 }
@@ -522,6 +682,10 @@ void Iris7Controller::HandleDsiClockFailure(DsiClockSetResult result, const char
 }
 
 void Iris7Controller::BeforeSetPowerMode(uint64_t display_id, IrisPowerMode mode, bool teardown) {
+  // Repeated ON notifications must not cancel an active request.
+  if (job_ && (teardown || mode != IrisPowerMode::kOn || !panel_on_)) {
+    job_->cancelled = true;
+  }
   if (auto *iris7 = GetIris7Wrapper()) {
     iris7->BeforeSetPowerMode(static_cast<unsigned long>(display_id), static_cast<int>(mode),
                               teardown);
@@ -541,41 +705,21 @@ void Iris7Controller::AfterSetPowerMode(uint64_t display_id, IrisPowerMode prev_
     return;
   }
 
-  // Iris7P PT bit-clk is requested from the active-present state machine.
-  // The legacy host callback has no committed-clock readback, so PT configuration
-  // follows a settling window rather than a verified hardware-clock state.
-  // Skip re-arm on AOD Doze -> On when PT is already confirmed so fingerprint unlock
-  // does not bounce DSI bit-clk and race the 120 Hz path.
-  if (mode == IrisPowerMode::kOn) {
-    const bool skip_pt_rearm =
-        (prev_mode == IrisPowerMode::kDoze) && pt_confirmed_ && !pending_pt_;
-    if (skip_pt_rearm) {
-      ALOGI("Pxlw Iris7: skip auto-PT re-arm on Doze->On (PT already confirmed)");
-    } else {
-      // SDM may still be in deferred power-on here. The PT state machine requests
-      // and verifies the clock from the first active present instead.
-      ALOGI("Pxlw Iris7: defer post-On PT bit-clk request until active present");
-      pending_pt_ = true;
-      pt_requested_ = false;
-      pt_confirmed_ = false;
-      pt_present_count_ = 0;
-      pt_phase_ = 0;
-      pt_phase_frame_ = 0;
-      pt_attempts_ = 0;
-      pt_clock_retries_ = 0;
-    }
-  } else if (mode == IrisPowerMode::kOff || mode == IrisPowerMode::kDozeSuspend) {
-    pending_pt_ = false;
-    pt_requested_ = false;
-    pt_confirmed_ = false;
-    pt_present_count_ = 0;
-    pt_phase_ = 0;
-    pt_phase_frame_ = 0;
-    pt_attempts_ = 0;
-    pt_clock_retries_ = 0;
-  }
-
-  if (mode != IrisPowerMode::kOn) {
+  // A redundant ON must not orphan an active session or prevent its OFF.
+  if (panel_on_ && mode == IrisPowerMode::kOn) return;
+  panel_on_ = mode == IrisPowerMode::kOn;
+  idle_checked_ = false;
+  abyp_confirmed_ = false;
+  wake_attempts_ = 0;
+  sleep_attempts_ = 0;
+  demand_ = false;
+  wake_failed_ = false;
+  // Re-probe on active present, including Doze->On. Existing PT skips DSI bounce.
+  ResetPt();
+  if (mode == IrisPowerMode::kOff) pq_resets_.clear();
+  config_hold_ = false;
+  config_retry_ns_ = 0;
+  if (!panel_on_) {
     memc_on_ = false;
     memc_off_pending_ = false;
     memc_request_driven_ = false;
@@ -614,45 +758,123 @@ void Iris7Controller::OnPostCommitPresent(const IrisPresentInfo &info) {
     iris7->PresentDisplay(static_cast<unsigned long>(info.display_id));
   }
 
-  MaybeRequestPt();
-  if (!MaybeRequestExplicitMemc(info)) {
-    MaybeRequestVideoMemc(info);
+  if (!panel_on_ || info.display_id != 0) return;
+
+  IrisRequestCmd cmds[kMemcRequestMaxCmds] = {};
+  const int count = ReadRequest(cmds);
+  const bool stable = !info.pending_config && !info.rr_pending;
+  // A real submission was held by CanApplyPendingConfig(). Do not interrupt
+  // FRC merely because a future refresh-rate change has been scheduled.
+  if (stable) {
+    config_hold_ = false;
+    config_retry_ns_ = 0;
+  } else if (config_hold_ && memc_on_ && !SuspendMemcForConfig()) {
+    return;
+  }
+  if (pt_confirmed_ && !pq_resets_.empty()) RetryPqResets(cmds, count);
+  const bool video = count == 0 && !info.hdr_content && info.video_present &&
+                     info.video_layer_count == 1 && info.video_coverage >= kMemcMinVideoCoverage &&
+                     property_get_bool("persist.sys.display.iris.auto_memc", true);
+  if (video && (stable || memc_on_)) {
+    if (memc_video_frames_ < kMemcEnterFrames) ++memc_video_frames_;
+    memc_novideo_frames_ = 0;
+  } else {
+    memc_video_frames_ = 0;
+    if (memc_novideo_frames_ < kMemcExitFrames) ++memc_novideo_frames_;
+  }
+  const bool demand = count > 0 || (video && memc_video_frames_ >= kMemcEnterFrames);
+  const bool block_sleep = count != 0 || video || info.hdr_content || !stable || !pq_resets_.empty();
+  // Timing-only changes on the desktop do not invalidate confirmed ABYP.
+  if (block_sleep && !abyp_confirmed_) idle_checked_ = false;
+  const bool request_changed = count >= 0 &&
+      !MemcRequestCmdsEqual(cmds, count, demand_cmds_, demand_ncmds_);
+  if (request_changed) {
+    demand_ncmds_ = count;
+    for (int i = 0; i < count; ++i) demand_cmds_[i] = cmds[i];
+  }
+  if (demand != demand_ || request_changed) {
+    demand_ = demand;
+    wake_failed_ = false;
+    wake_attempts_ = 0;
+    sleep_attempts_ = 0;
+    if (!demand && pending_pt_) ResetPt();
+  }
+  if (job_) {
+    const bool sleep = job_->action == Transition::kSleep;
+    if (sleep ? block_sleep : !demand) job_->cancelled = true;
+    if (!job_->done) return;
+    auto finished = std::move(job_);
+    ResetPt();
+    abyp_confirmed_ = false;
+    if (!finished->cancelled) {
+      pt_confirmed_ = finished->mode == Mode::kPt;
+      abyp_confirmed_ = finished->mode == Mode::kBypass;
+      if (finished->action == Transition::kProbe && abyp_confirmed_) {
+        pending_pt_ = true;
+      } else if (!sleep && !pt_confirmed_) {
+        wake_failed_ = true;
+        ALOGW("Pxlw Iris7: PT unavailable (attempt %u/3)", wake_attempts_);
+      } else if (sleep && abyp_confirmed_) {
+        ALOGI("Pxlw Iris7: ABYP confirmed");
+      }
+      if (sleep && !abyp_confirmed_) {
+        idle_checked_ = sleep_attempts_ >= 3;
+        ALOGW("Pxlw Iris7: ABYP not confirmed (attempt %u/3)", sleep_attempts_);
+      }
+    } else {
+      if (sleep && sleep_attempts_ > 0) --sleep_attempts_;
+      // Cancellation never proves what an already submitted HAL command did.
+      // Preserve the single-flight job until done, discard its state and re-probe.
+      idle_checked_ = false;
+    }
+  }
+  if (demand && !pt_confirmed_) {
+    if (!stable) return;
+    if (wake_failed_) {
+      if (wake_attempts_ >= 3) return;
+      wake_failed_ = false;
+    }
+    if (!pending_pt_) {
+      ++wake_attempts_;
+      StartTransition(Transition::kProbe);
+    } else {
+      MaybeRequestPt();
+      if (!job_ && !pending_pt_) {
+        wake_failed_ = true;
+        if (wake_attempts_ < 3) {
+          ++wake_attempts_;
+          wake_failed_ = false;
+          StartTransition(Transition::kProbe);
+        }
+      }
+      if (pending_pt_ && host_.refresh) host_.refresh(host_.cookie);
+    }
+    return;
+  }
+  // Malformed requests must still release the previous session and VRR hold.
+  if (pt_confirmed_ && !MaybeRequestExplicitMemc(info, cmds, count > 0 ? count : 0)) {
+    MaybeRequestVideoMemc(info, video);
+  }
+  if (!block_sleep && !abyp_confirmed_ && !idle_checked_ && sleep_attempts_ < 3 &&
+      !memc_on_ && !memc_off_pending_ && !memc_request_driven_ && pq_resets_.empty()) {
+    idle_checked_ = true;
+    ++sleep_attempts_;
+    StartTransition(Transition::kSleep);
   }
 }
 
 bool Iris7Controller::OnDsiClkEnabled() {
+  // Acknowledge the service's post-bypass callback without rearming Auto-PT.
   uint64_t target = 0;
-  const bool has_supported_target = ResolveDsiBitClk(host_, /*pt_rate=*/true, &target);
-  if (!has_supported_target) {
-    ALOGW("Pxlw Iris7: SetIrisDynamicDsiClk enable=1 — no supported DSI clock");
-  }
-
-  pending_pt_ = true;
-  pt_requested_ = false;
-  pt_confirmed_ = false;
-  pt_present_count_ = 0;
-  pt_phase_ = 0;
-  pt_phase_frame_ = 0;
-  pt_clock_retries_ = 0;
-  ALOGI("Pxlw Iris7: defer service enable clock request until active present");
-
-  if (host_.refresh) {
-    host_.refresh(host_.cookie);
-  }
-
-  return has_supported_target;
+  return panel_on_ && ResolveDsiBitClk(host_, /*pt_rate=*/true, &target);
 }
 
 void Iris7Controller::MaybeRequestPt() {
-  if (!pending_pt_ || pt_requested_) {
-    return;
-  }
-  if (pt_attempts_ >= kPtMaxAttempts) {
+  if (pt_present_count_ >= kPtLatchFrames + 32) {
     pending_pt_ = false;
-    ALOGW("Pxlw Iris7: auto-PT gave up after %u attempts", pt_attempts_);
+    ALOGW("Pxlw Iris7: PT clock request timed out");
     return;
   }
-
   pt_present_count_++;
 
   // Phase 0: request the default rate. Advance only when the legacy host callback
@@ -712,43 +934,64 @@ void Iris7Controller::MaybeRequestPt() {
     pt_phase_ = 4;
   }
 
-  // Phase 4: irisConfigureSet(56, 0) -> BypassToPt.
-  auto iris = GetIrisHal();
-  if (iris == nullptr) {
-    ALOGW("Pxlw Iris7: auto-PT IIris getService failed (retry)");
-    pt_phase_ = 0;
-    pt_phase_frame_ = pt_present_count_;
-    return;
-  }
-
-  android::hardware::hidl_vec<int32_t> vals;
-  vals.resize(1);
-  vals[0] = 0;
-  auto ret = iris->irisConfigureSet(56 /* IRIS_ANALOG_BYPASS_MODE */, vals);
-  pt_attempts_++;
-  pt_requested_ = true;
   pending_pt_ = false;
-  if (!ret.isOk()) {
-    ALOGE("Pxlw Iris7: auto-PT irisConfigureSet transport failed: %s",
-          ret.description().c_str());
-    return;
-  }
-  pt_confirmed_ = (int32_t(ret) == 0);
-  ALOGI("Pxlw Iris7: auto-PT irisConfigureSet(56, 0) status=%d attempt=%u after %u presents",
-        int32_t(ret), pt_attempts_, pt_present_count_);
+  abyp_confirmed_ = false;
+  StartTransition(Transition::kWake);
 }
 
-bool Iris7Controller::MaybeRequestExplicitMemc(const IrisPresentInfo &info) {
-  char prop[PROPERTY_VALUE_MAX] = {};
-  property_get("sys.display.iris.memc_request", prop, "");
-  prop[sizeof(prop) - 1] = '\0';
-
-  IrisRequestCmd req_cmds[kMemcRequestMaxCmds] = {};
-  int req_n = ParseMemcRequest(prop, req_cmds, kMemcRequestMaxCmds);
-  if (req_n < 0) {
-    ALOGW("Pxlw Iris7: memc_request malformed '%s' — ignoring", prop);
-    req_n = 0;
+// Keep pending resets separate from the active command cache. A later request
+// for the same type owns it until it is released or successfully reprogrammed.
+void Iris7Controller::ResetUnusedPq(const IrisRequestCmd *next, int count, const char *reason) {
+  auto iris = GetIrisHal();
+  int32_t seen[kMemcRequestMaxCmds] = {};
+  int nseen = 0;
+  for (int i = 0; i < memc_request_ncmds_; ++i) {
+    const int32_t type = memc_request_cmds_[i].type;
+    if (type == 258 || HasRequestType(next, count, type) || ContainsType(seen, nseen, type) ||
+        pq_resets_.count(type)) continue;
+    seen[nseen++] = type;
+    android::hardware::hidl_vec<int32_t> vals;
+    if (!BuildOffPayload(type, &vals)) continue;
+    if (!iris || SendIrisConfigureSet(iris, type, vals, "OFF", reason) != 0) {
+      pq_resets_[type] = {1, systemTime(SYSTEM_TIME_MONOTONIC) + kMemcUnwindNs};
+    } else {
+      pq_resets_.erase(type);
+    }
   }
+  if (!pq_resets_.empty() && host_.refresh) host_.refresh(host_.cookie);
+}
+
+void Iris7Controller::RetryPqResets(const IrisRequestCmd *next, int count) {
+  constexpr unsigned kMaxAttempts = 3;
+  const int64_t now = systemTime(SYSTEM_TIME_MONOTONIC);
+  bool refresh = false;
+  for (auto it = pq_resets_.begin(); it != pq_resets_.end();) {
+    const int32_t type = it->first;
+    auto &reset = it->second;
+    if (HasRequestType(next, count, type) || reset.attempts >= kMaxAttempts) {
+      ++it;
+      continue;
+    }
+    if (now >= reset.retry_ns) {
+      android::hardware::hidl_vec<int32_t> vals;
+      auto iris = GetIrisHal();
+      if (iris && BuildOffPayload(type, &vals) &&
+          SendIrisConfigureSet(iris, type, vals, "OFF", "PQ retry") == 0) {
+        it = pq_resets_.erase(it);
+        continue;
+      }
+      ++reset.attempts;
+      reset.retry_ns = now + kMemcUnwindNs;
+      if (reset.attempts == kMaxAttempts) ALOGW("Pxlw Iris7: keep PT, PQ OFF failed: %d", type);
+    }
+    refresh |= reset.attempts < kMaxAttempts;
+    ++it;
+  }
+  if (refresh && host_.refresh) host_.refresh(host_.cookie);
+}
+
+bool Iris7Controller::MaybeRequestExplicitMemc(const IrisPresentInfo &info,
+                                                const IrisRequestCmd *req_cmds, int req_n) {
   const bool want_on = (req_n > 0);
 
   if (!want_on && !memc_request_driven_) {
@@ -827,19 +1070,7 @@ bool Iris7Controller::MaybeRequestExplicitMemc(const IrisPresentInfo &info) {
         memc_on_ = false;
       }
     }
-    int32_t reset_types[kMemcRequestMaxCmds] = {};
-    int nreset = 0;
-    for (int c = 0; c < memc_request_ncmds_; c++) {
-      const int32_t type = memc_request_cmds_[c].type;
-      if (type == 258 || ContainsType(reset_types, nreset, type)) {
-        continue;
-      }
-      reset_types[nreset++] = type;
-      if (!BuildOffPayload(type, &vals)) {
-        continue;
-      }
-      SendIrisConfigureSet(iris, type, vals, "OFF", reason);
-    }
+    ResetUnusedPq(nullptr, 0, reason);
     if (memc_reset_failed) {
       memc_off_pending_ = true;
       memc_request_driven_ = true;
@@ -866,24 +1097,7 @@ bool Iris7Controller::MaybeRequestExplicitMemc(const IrisPresentInfo &info) {
     memc_on_ = false;
   }
 
-  // Reconfiguring from an active request: reset any previously set non-258 type not in req_cmds.
-  if (memc_request_driven_) {
-    android::hardware::hidl_vec<int32_t> off_vals;
-    int32_t reset_types[kMemcRequestMaxCmds] = {};
-    int nreset = 0;
-    for (int c = 0; c < memc_request_ncmds_; c++) {
-      const int32_t prev_type = memc_request_cmds_[c].type;
-      if (prev_type == 258 || HasRequestType(req_cmds, req_n, prev_type) ||
-          ContainsType(reset_types, nreset, prev_type)) {
-        continue;
-      }
-      reset_types[nreset++] = prev_type;
-      if (!BuildOffPayload(prev_type, &off_vals)) {
-        continue;
-      }
-      SendIrisConfigureSet(iris, prev_type, off_vals, "OFF", "reconfigure");
-    }
-  }
+  if (memc_request_driven_) ResetUnusedPq(req_cmds, req_n, "reconfigure");
 
   IrisRequestCmd applied_cmds[kMemcRequestMaxCmds] = {};
   int applied_n = 0;
@@ -892,17 +1106,7 @@ bool Iris7Controller::MaybeRequestExplicitMemc(const IrisPresentInfo &info) {
   bool new_memc_on = memc_on_;
   for (int c = 0; c < req_n; c++) {
     const IrisRequestCmd &cmd = req_cmds[c];
-    if (cmd.type == 56 /* IRIS_ANALOG_BYPASS_MODE: managed by auto-PT */) {
-      if (cmd.nvals > 0 && cmd.vals[0] == 0) {
-        ALOGI("Pxlw Iris7: memc_request skipping irisConfigureSet(56, [0]) (already in PT)");
-      } else {
-        ALOGW("Pxlw Iris7: memc_request ignoring irisConfigureSet(56, ...) (managed by auto-PT)");
-      }
-      applied_cmds[applied_n++] = cmd;
-      continue;
-    }
-
-    if (memc_request_driven_ && cmd.type != 258 &&
+    if (memc_request_driven_ && cmd.type != 258 && !pq_resets_.count(cmd.type) &&
         HasExactRequestCmd(memc_request_cmds_, memc_request_ncmds_, cmd)) {
       applied_cmds[applied_n++] = cmd;
       continue;
@@ -916,6 +1120,7 @@ bool Iris7Controller::MaybeRequestExplicitMemc(const IrisPresentInfo &info) {
     const int32_t status = SendIrisConfigureSet(iris, cmd.type, vals, "ON", reason);
     if (status == 0) {
       applied_cmds[applied_n++] = cmd;
+      pq_resets_.erase(cmd.type);
       if (cmd.type == 258) {
         new_memc_on = (cmd.nvals > 0 && cmd.vals[0] > 0);
       }
@@ -955,18 +1160,9 @@ bool Iris7Controller::MaybeRequestExplicitMemc(const IrisPresentInfo &info) {
   return true;
 }
 
-void Iris7Controller::MaybeRequestVideoMemc(const IrisPresentInfo &info) {
-  char prop[PROPERTY_VALUE_MAX] = {};
-  property_get("persist.sys.display.iris.auto_memc", prop, "1");
-  prop[sizeof(prop) - 1] = '\0';
-  const bool kill = (prop[0] == '0');
-  if (kill && !memc_on_) {
-    return;
-  }
-
-  if (pending_pt_ || !pt_confirmed_) {
-    return;
-  }
+void Iris7Controller::MaybeRequestVideoMemc(const IrisPresentInfo &info, bool video) {
+  const bool kill = !property_get_bool("persist.sys.display.iris.auto_memc", true);
+  if (kill && !memc_on_) return;
 
   const int active_config = info.active_config;
   const bool active_changed = (memc_last_config_ >= 0 && active_config != memc_last_config_);
@@ -978,17 +1174,6 @@ void Iris7Controller::MaybeRequestVideoMemc(const IrisPresentInfo &info) {
     memc_video_frames_ = 0;
     memc_novideo_frames_ = 0;
     return;
-  }
-
-  const bool eligible =
-      info.video_present && info.video_layer_count == 1 && info.video_coverage >= kMemcMinVideoCoverage;
-  const bool video = !kill && eligible && !info.hdr_content;
-  if (video) {
-    memc_video_frames_++;
-    memc_novideo_frames_ = 0;
-  } else {
-    memc_novideo_frames_++;
-    memc_video_frames_ = 0;
   }
 
   const bool want_on = video && !memc_on_ && !enter_blocked && memc_video_frames_ >= kMemcEnterFrames;
@@ -1064,8 +1249,34 @@ void Iris7Controller::MaybeRequestVideoMemc(const IrisPresentInfo &info) {
                                         : "");
 }
 
+// Shared by explicit and auto-video sessions. Only suspend 258: preserve PQ
+// ownership and remove the cached 258 so the latest request can replay it.
+bool Iris7Controller::SuspendMemcForConfig() {
+  const int64_t now = systemTime(SYSTEM_TIME_MONOTONIC);
+  if (now < config_retry_ns_) return false;
+  auto iris = GetIrisHal();
+  android::hardware::hidl_vec<int32_t> vals;
+  BuildOffPayload(258, &vals);
+  if (!iris || SendIrisConfigureSet(iris, 258, vals, "OFF", "config pending") != 0) {
+    config_retry_ns_ = now + kMemcUnwindNs;
+    return false;
+  }
+  memc_off_time_ns_ = systemTime(SYSTEM_TIME_MONOTONIC);
+  memc_on_ = false;
+  memc_off_pending_ = false;
+  memc_video_frames_ = memc_novideo_frames_ = 0;
+  int kept = 0;
+  for (int i = 0; i < memc_request_ncmds_; ++i) {
+    if (memc_request_cmds_[i].type != 258) memc_request_cmds_[kept++] = memc_request_cmds_[i];
+  }
+  memc_request_ncmds_ = kept;
+  memc_request_driven_ = kept != 0;
+  return true;
+}
+
 bool Iris7Controller::CanApplyPendingConfig() {
   if (memc_on_) {
+    config_hold_ = true;
     if (host_.refresh) {
       host_.refresh(host_.cookie);
     }
