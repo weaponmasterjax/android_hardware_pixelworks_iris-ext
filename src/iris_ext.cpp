@@ -118,6 +118,41 @@ bool ResolveDsiBitClk(const IrisDisplayHost &host, bool pt_rate, uint64_t *out_c
   return true;
 }
 
+enum class Sdr2HdrPath { kOff, kChip, kSoft };
+
+// Mirrors pxlw::IrisService::parseSdr2hdrSetting + odm/etc/iris_configs.xml:
+// - 267:0 or 267:3,0 -> OFF
+// - 267:4,<gid> (gid >= 0) -> Chip SDR2HDR (AnalogBypassMode=0)
+// - 267:5,<gid>,<ratio> (gid >= 0, nvals >= 3) -> SoftIris EDR (AnalogBypassMode=1;
+//   nvals < 3 forces edr_ratio=0 inside IrisService, which disables EDR)
+// - 267:3,<id>[,...] -> Id 31..33 are SoftIris EDR; other id > 0 are Chip SDR2HDR
+Sdr2HdrPath ClassifySdr2HdrPath(const Iris7Controller::IrisRequestCmd &cmd) {
+  if (cmd.type != 267 || cmd.nvals < 1) {
+    return Sdr2HdrPath::kOff;
+  }
+  const int32_t mode = cmd.vals[0];
+  if (mode == 0 || cmd.nvals < 2) {
+    return Sdr2HdrPath::kOff;
+  }
+  const int32_t arg1 = cmd.vals[1];
+  if (mode == 4) {
+    return arg1 >= 0 ? Sdr2HdrPath::kChip : Sdr2HdrPath::kOff;
+  }
+  if (mode == 5) {
+    return (arg1 >= 0 && cmd.nvals >= 3) ? Sdr2HdrPath::kSoft : Sdr2HdrPath::kOff;
+  }
+  if (mode == 3) {
+    if (arg1 <= 0) {
+      return Sdr2HdrPath::kOff;
+    }
+    if (arg1 >= 31 && arg1 <= 33) {
+      return Sdr2HdrPath::kSoft;
+    }
+    return Sdr2HdrPath::kChip;
+  }
+  return Sdr2HdrPath::kOff;
+}
+
 // Parse sys.display.iris.memc_request into IrisRequestCmd entries.
 // Accepted:
 // - "" / "0" / "off" -> off (return 0)
@@ -243,19 +278,32 @@ int ParseMemcRequest(const char *prop, Iris7Controller::IrisRequestCmd *cmds, in
   }
 
   // Strip externally supplied bypass commands before deciding demand or caching.
-  // A batch of stock OFF commands is equivalent to clearing the property.
+  // Keep only the last type-267 command so cached state never holds superseded
+  // SDR2HDR/EDR paths. A batch of stock OFF commands is equivalent to clearing
+  // the property.
   int kept = 0;
-  bool active = false;
+  int last_267_idx = -1;
   for (int i = 0; i < ncmds; ++i) {
-    const auto &cmd = cmds[i];
+    const Iris7Controller::IrisRequestCmd cmd = cmds[i];
     if (cmd.type == 56) continue;
     if (cmd.type == 267) {
-      if (cmd.nvals < 2) return -1;
-      active |= cmd.vals[1] != 0;
+      if (cmd.nvals < 1 || (cmd.nvals < 2 && cmd.vals[0] != 0)) return -1;
+      if (last_267_idx >= 0) {
+        cmds[last_267_idx] = cmd;
+        continue;
+      }
+      last_267_idx = kept;
+    }
+    cmds[kept++] = cmd;
+  }
+  bool active = false;
+  for (int i = 0; i < kept; ++i) {
+    const auto &cmd = cmds[i];
+    if (cmd.type == 267) {
+      active |= ClassifySdr2HdrPath(cmd) != Sdr2HdrPath::kOff;
     } else {
       active |= cmd.vals[0] > 0;
     }
-    cmds[kept++] = cmd;
   }
   return active ? kept : 0;
 }
@@ -1104,12 +1152,55 @@ bool Iris7Controller::MaybeRequestExplicitMemc(const IrisPresentInfo &info,
   bool memc_258_failed = false;
   bool transport_failed = false;
   bool new_memc_on = memc_on_;
+  bool has_prev_267 = false;
+  IrisRequestCmd prev_267_cmd = {};
+  Sdr2HdrPath active_267_path = Sdr2HdrPath::kOff;
+  if (memc_request_driven_) {
+    for (int i = 0; i < memc_request_ncmds_; ++i) {
+      if (memc_request_cmds_[i].type == 267) {
+        has_prev_267 = true;
+        prev_267_cmd = memc_request_cmds_[i];
+        active_267_path = ClassifySdr2HdrPath(memc_request_cmds_[i]);
+        break;
+      }
+    }
+  }
   for (int c = 0; c < req_n; c++) {
     const IrisRequestCmd &cmd = req_cmds[c];
     if (memc_request_driven_ && cmd.type != 258 && !pq_resets_.count(cmd.type) &&
         HasExactRequestCmd(memc_request_cmds_, memc_request_ncmds_, cmd)) {
       applied_cmds[applied_n++] = cmd;
+      if (cmd.type == 267) {
+        active_267_path = ClassifySdr2HdrPath(cmd);
+      }
       continue;
+    }
+
+    // IrisService rejects direct Chip SDR2HDR (AnalogBypassMode=0) <-> SoftIris EDR
+    // (AnalogBypassMode=1) transitions; close any active or lingering path first on
+    // the FIFO looper before enabling the target path.
+    const Sdr2HdrPath next_267_path =
+        cmd.type == 267 ? ClassifySdr2HdrPath(cmd) : Sdr2HdrPath::kOff;
+    bool pre_closed_267 = false;
+    if (cmd.type == 267 && next_267_path != Sdr2HdrPath::kOff &&
+        ((active_267_path != Sdr2HdrPath::kOff && active_267_path != next_267_path) ||
+         pq_resets_.count(267) != 0)) {
+      android::hardware::hidl_vec<int32_t> off_vals;
+      BuildOffPayload(267, &off_vals);
+      const char *off_reason =
+          pq_resets_.count(267) != 0 ? "sdr2hdr pending reset" : "sdr2hdr path switch";
+      const int32_t off_status = SendIrisConfigureSet(iris, 267, off_vals, "OFF", off_reason);
+      if (off_status != 0) {
+        transport_failed = true;
+        if (has_prev_267) {
+          applied_cmds[applied_n++] = prev_267_cmd;
+        }
+        continue;
+      }
+      active_267_path = Sdr2HdrPath::kOff;
+      has_prev_267 = false;
+      pq_resets_.erase(267);
+      pre_closed_267 = true;
     }
 
     android::hardware::hidl_vec<int32_t> vals;
@@ -1117,12 +1208,36 @@ bool Iris7Controller::MaybeRequestExplicitMemc(const IrisPresentInfo &info,
     for (int i = 0; i < cmd.nvals; i++) {
       vals[i] = cmd.vals[i];
     }
-    const int32_t status = SendIrisConfigureSet(iris, cmd.type, vals, "ON", reason);
+    int32_t status = SendIrisConfigureSet(iris, cmd.type, vals, "ON", reason);
+    // Recover once if HAL rejected 267 because of an untracked active path (e.g. set
+    // externally via irisConfig or retained across Doze->On after cache clear).
+    if (cmd.type == 267 && next_267_path != Sdr2HdrPath::kOff && !pre_closed_267 &&
+        status != 0 && status != INT32_MIN) {
+      android::hardware::hidl_vec<int32_t> off_vals;
+      BuildOffPayload(267, &off_vals);
+      const int32_t off_status =
+          SendIrisConfigureSet(iris, 267, off_vals, "OFF", "sdr2hdr conflict recovery");
+      if (off_status != 0) {
+        transport_failed = true;
+        if (has_prev_267) {
+          applied_cmds[applied_n++] = prev_267_cmd;
+        }
+        continue;
+      }
+      active_267_path = Sdr2HdrPath::kOff;
+      has_prev_267 = false;
+      pq_resets_.erase(267);
+      status = SendIrisConfigureSet(iris, cmd.type, vals, "ON", "sdr2hdr conflict retry");
+    }
     if (status == 0) {
       applied_cmds[applied_n++] = cmd;
       pq_resets_.erase(cmd.type);
       if (cmd.type == 258) {
         new_memc_on = (cmd.nvals > 0 && cmd.vals[0] > 0);
+      } else if (cmd.type == 267) {
+        active_267_path = next_267_path;
+        has_prev_267 = true;
+        prev_267_cmd = cmd;
       }
     } else if (status == INT32_MIN) {
       transport_failed = true;
